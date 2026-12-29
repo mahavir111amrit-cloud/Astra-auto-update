@@ -1,0 +1,15 @@
+# Netlify configuration for the Astra AI dataset auto-update.
+# Scheduled function runs daily and stores the regenerated feed in Netlify Blobs.
+[build]
+  publish = "public"
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+
+[functions."update-dataset"]
+  schedule = "@daily"
+
+[functions."dataset"]
+  # Public JSON endpoint: GET /.netlify/functions/dataset
+  cors = true

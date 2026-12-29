@@ -1,0 +1,17 @@
+{
+  "name": "astra-auto-update",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Server-side scheduled auto-update for Astra AI's live dataset (GitHub Actions + Netlify + Vercel variants).",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "update": "node build-live-dataset.mjs",
+    "test": "node test_autoupdate.mjs"
+  },
+  "dependencies": {
+    "@netlify/blobs": "^8.1.0"
+  }
+}

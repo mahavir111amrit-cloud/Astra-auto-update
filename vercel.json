@@ -1,0 +1,8 @@
+{
+  "crons": [
+    {
+      "path": "/api/update-dataset",
+      "schedule": "0 3 * * *"
+    }
+  ]
+}
