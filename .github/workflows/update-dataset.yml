@@ -1,1 +1,41 @@
+name: Update Astra live dataset
 
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: astra-dataset-update
+  cancel-in-progress: false
+
+jobs:
+  update-dataset:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Regenerate live dataset from real public sources
+        run: node build-live-dataset.mjs
+
+      - name: Commit updated dataset if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add astra-live-dataset.json astra-live-dataset.txt
+          if git diff --cached --quiet; then
+            echo "No dataset changes to commit"
+          else
+            git commit -m "chore: auto-update Astra live dataset [skip ci]"
+            git push
+          fi
