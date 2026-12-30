@@ -1,7 +1,8 @@
-name: Update Astra live dataset
+name: Update Astra live dataset + train server model
 
 on:
   schedule:
+    # Daily at 03:00 UTC (08:30 IST). GitHub may delay scheduled runs by a few minutes.
     - cron: '0 3 * * *'
   workflow_dispatch: {}
 
@@ -15,7 +16,7 @@ concurrency:
 jobs:
   update-dataset:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,14 +29,26 @@ jobs:
       - name: Regenerate live dataset from real public sources
         run: node build-live-dataset.mjs
 
-      - name: Commit updated dataset if changed
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install training dependencies
+        run: pip install -r requirements.txt
+
+      - name: Train Astra server model on the fresh dataset
+        run: python train.py --dataset astra-live-dataset.json --model-out astra-server-model.json --pt-out astra-server-model.pt
+
+      - name: Commit dataset + server model if changed
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add astra-live-dataset.json astra-live-dataset.txt
+          git add astra-live-dataset.json astra-live-dataset.txt astra-server-model.json astra-server-model.pt
           if git diff --cached --quiet; then
-            echo "No dataset changes to commit"
+            echo "No dataset/model changes to commit"
           else
-            git commit -m "chore: auto-update Astra live dataset [skip ci]"
+            git commit -m "chore: auto-update Astra dataset + server model [skip ci]"
             git push
           fi
