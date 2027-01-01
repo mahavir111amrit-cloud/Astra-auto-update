@@ -1,257 +1,282 @@
 #!/usr/bin/env node
-// Tests for llm-augment.mjs. Run: node test_llm_augment.mjs (no npm install needed)
-import { readFile, writeFile, mkdtemp, rm } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
-import { spawn } from 'node:child_process';
-import { tmpdir } from 'node:os';
+import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { augmentDataset, parsePairs, requestProvider, resolveOptions, collectExistingPairs, parseArgs } from './llm-augment.mjs';
+import { PROVIDERS, PROVIDER_ORDER, availableProviders, parsePairs, callProvider, augmentDataset, runCli } from './llm-augment.mjs';
 
-const ROOT = path.dirname(fileURLToPath(import.meta.url));
-let passed = 0, failed = 0;
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+let pass = 0, fail = 0;
 const failures = [];
 function ok(cond, name, extra) {
-  if (cond) { passed++; console.log('  PASS  ' + name); }
-  else { failed++; failures.push(name + (extra ? ' — ' + extra : '')); console.log('  FAIL  ' + name + (extra ? ' — ' + extra : '')); }
+  if (cond) { pass++; return true; }
+  fail++; failures.push(name + (extra ? ' — ' + extra : '')); return false;
 }
 function eq(a, b, name) { return ok(a === b, name, 'got ' + JSON.stringify(a) + ', expected ' + JSON.stringify(b)); }
-function section(name) { console.log('\n# ' + name); }
-function runNode(args, opts = {}) {
-  return new Promise((resolve) => {
-    const env = { ...process.env, ...(opts.env || {}) };
-    for (const k of ['GEMINI_API_KEY', 'OPENAI_API_KEY', 'NVIDIA_API_KEY']) if (!(k in (opts.env || {}))) delete env[k];
-    const child = spawn(process.execPath, args, { cwd: opts.cwd || ROOT, env });
-    let stdout = '', stderr = '';
-    child.stdout.on('data', d => { stdout += d; });
-    child.stderr.on('data', d => { stderr += d; });
-    child.on('exit', code => resolve({ code, stdout, stderr }));
-  });
-}
 function jsonRes(obj, status = 200, headers = {}) {
   return new Response(JSON.stringify(obj), { status, headers: { 'content-type': 'application/json', ...headers } });
 }
+function findFile(candidates) { for (const c of candidates) if (fs.existsSync(c)) return c; return ''; }
 
-/* 1. static checks */
-section('static checks');
-const src = await readFile(path.join(ROOT, 'llm-augment.mjs'), 'utf8');
-ok(/GEMINI_API_KEY/.test(src) && /OPENAI_API_KEY/.test(src) && /NVIDIA_API_KEY/.test(src), 'reads the three API keys from env');
-ok(/https:\/\/generativelanguage\.googleapis\.com\/v1beta\/models\//.test(src), 'Gemini generateContent endpoint present');
-ok(/https:\/\/api\.openai\.com\/v1\/chat\/completions/.test(src), 'OpenAI chat/completions endpoint present');
-ok(/https:\/\/integrate\.api\.nvidia\.com\/v1\/chat\/completions/.test(src), 'NVIDIA chat/completions endpoint present');
-const keyPatterns = [/sk-[A-Za-z0-9_-]{20,}/, /nvapi-[A-Za-z0-9_-]{16,}/, /AIza[0-9A-Za-z_-]{20,}/, /sk-or-v1-[A-Za-z0-9_-]{8,}/, /gsk_[A-Za-z0-9]{16,}/, /Bearer\s+[A-Za-z0-9_-]{20,}/];
-keyPatterns.forEach((re, i) => ok(!re.test(src), 'no hardcoded key pattern #' + (i + 1)));
-ok(!/openrouter|groq|cloudflare|huggingface|github models/i.test(src), 'no non-approved providers referenced');
-ok(/parsePairs/.test(src) && /JSON\.parse/.test(src), 'strict JSON parsing present');
-ok(/source: 'llm:' \+ provider/.test(src), 'augmented items mark source llm:<provider>');
-ok(/alreadyAugmented/.test(src) && /collectExistingPairs/.test(src), 'rotation + dedupe logic present');
-ok(/retries/.test(src) && /429/.test(src) && /retry-after/i.test(src), 'retry + rate-limit handling present');
+const src = fs.readFileSync(path.join(HERE, 'llm-augment.mjs'), 'utf8');
+const expected = ['openrouter', 'groq', 'nvidia', 'gemini', 'github', 'cloudflare', 'huggingface', 'openai'];
+eq(PROVIDER_ORDER.join(','), expected.join(','), '8 providers in order');
+for (const id of expected) ok(!!PROVIDERS[id], 'provider definition: ' + id);
+ok(PROVIDERS.cloudflare.envKeys.includes('CLOUDFLARE_API_TOKEN') && PROVIDERS.cloudflare.envKeys.includes('CLOUDFLARE_ACCOUNT_ID'), 'cloudflare env keys');
+ok(PROVIDERS.huggingface.envKeys.includes('HUGGINGFACE_API_KEY') && PROVIDERS.huggingface.envKeys.includes('HF_TOKEN'), 'huggingface env keys');
+['OPENROUTER_API_KEY', 'GROQ_API_KEY', 'NVIDIA_API_KEY', 'GEMINI_API_KEY', 'GITHUB_TOKEN', 'CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID', 'HUGGINGFACE_API_KEY', 'HF_TOKEN', 'OPENAI_API_KEY'].forEach(k => ok(src.includes(k), 'env key name referenced: ' + k));
+const keyPatterns = [/sk-or-v1-[A-Za-z0-9_-]{8,}/, /gsk_[A-Za-z0-9]{16,}/, /nvapi-[A-Za-z0-9_-]{16,}/, /AIza[0-9A-Za-z_-]{20,}/, /hf_[A-Za-z0-9]{20,}/, /github_pat_[A-Za-z0-9_]{20,}/, /Bearer\s+[A-Za-z0-9_-]{20,}/, /sk-[A-Za-z0-9_-]{20,}/];
+keyPatterns.forEach((re, i) => ok(!re.test(src), 'no embedded key pattern #' + (i + 1)));
+ok(!/\bdemo\b/i.test(src), 'no demo wording');
 
-const pkg = JSON.parse(await readFile(path.join(ROOT, 'package.json'), 'utf8'));
-ok(pkg.scripts && pkg.scripts.augment === 'node llm-augment.mjs', 'package.json augment script');
-ok(pkg.scripts && pkg.scripts.test === 'node test_autoupdate.mjs' && pkg.scripts.update === 'node build-live-dataset.mjs', 'existing package.json scripts intact');
-const readme = await readFile(path.join(ROOT, 'README-server-training.md'), 'utf8');
-ok(/GEMINI_API_KEY/.test(readme) && /OPENAI_API_KEY/.test(readme) && /NVIDIA_API_KEY/.test(readme), 'README documents all three GitHub secrets');
-ok(/Settings.*Secrets.*Actions/i.test(readme), 'README explains where to add GitHub Actions secrets');
-ok(/llm-augment\.mjs/.test(readme) && /train\.py/.test(readme), 'README wires llm-augment before train.py');
-ok(/update-dataset\.yml/.test(readme) && /paste/i.test(readme), 'README notes manual workflow paste');
-const wfPath = '.github/workflows/update-dataset.yml';
-const wf = existsSync(path.join(ROOT, wfPath)) ? await readFile(path.join(ROOT, wfPath), 'utf8') : '';
-ok(/build-live-dataset\.mjs/.test(wf) && /train\.py/.test(wf), 'workflow still builds dataset and trains model');
-if (/llm-augment/.test(wf)) {
-  ok(/secrets\.GEMINI_API_KEY/.test(wf) && /secrets\.OPENAI_API_KEY/.test(wf) && /secrets\.NVIDIA_API_KEY/.test(wf), 'workflow passes all three keys from GitHub secrets');
-  ok(/run:\s*node llm-augment\.mjs/.test(wf), 'workflow runs llm-augment.mjs');
-  ok(wf.indexOf('node llm-augment.mjs') < wf.indexOf('python train.py'), 'workflow runs llm-augment before train.py');
-  ok(/workflow_dispatch:/.test(wf) && /provider:/.test(wf) && /max_items:/.test(wf), 'workflow_dispatch supports provider/max_items inputs');
+/* parsePairs */
+let p = parsePairs(JSON.stringify([{ q: 'What is X?', a: 'X is a thing.' }, { q: 'What is Y?', a: 'Y is another.' }]));
+ok(p.ok && p.pairs.length === 2, 'parsePairs valid array');
+p = parsePairs('```json\n' + JSON.stringify([{ q: 'Q1?', a: 'A1.' }]) + '\n```');
+ok(p.ok && p.pairs.length === 1, 'parsePairs strips code fences');
+p = parsePairs('Here: [{"q":"Q","a":"A"}]');
+ok(!p.ok && /parse fail/.test(p.error), 'parsePairs rejects prose + JSON');
+p = parsePairs('{"q":"Q","a":"A"}');
+ok(!p.ok, 'parsePairs rejects non-array');
+p = parsePairs('[{"q":"Q"}]');
+ok(!p.ok, 'parsePairs rejects missing a');
+p = parsePairs('[{"q":"placeholder","a":"placeholder"}]');
+ok(!p.ok, 'parsePairs rejects placeholder');
+p = parsePairs('[{"q":"Q","a":"A"},{"q":"Q","a":"A"}]');
+ok(p.ok && p.pairs.length === 1, 'parsePairs dedupes within response');
+p = parsePairs('not json');
+ok(!p.ok, 'parsePairs rejects invalid JSON');
+
+/* availableProviders */
+const allEnv = {
+  OPENROUTER_API_KEY: 'k-or', GROQ_API_KEY: 'k-groq', NVIDIA_API_KEY: 'k-nv', GEMINI_API_KEY: 'k-gem',
+  GITHUB_TOKEN: 'k-gh', CLOUDFLARE_API_TOKEN: 'k-cf', CLOUDFLARE_ACCOUNT_ID: 'acct-1',
+  HUGGINGFACE_API_KEY: 'k-hf', OPENAI_API_KEY: 'k-oai'
+};
+let av = availableProviders({}, '');
+eq(av.providers.length, 0, 'availableProviders empty env => 0');
+eq(av.skipped.length, 8, 'availableProviders empty env => 8 honest skips');
+av = availableProviders(allEnv, '');
+eq(av.providers.length, 8, 'availableProviders all env => 8');
+eq(av.skipped.length, 0, 'availableProviders all env => no skips');
+const hfOnly = availableProviders({ HF_TOKEN: 'k-hf' }, 'huggingface');
+ok(hfOnly.providers.length === 1 && hfOnly.providers[0].key === 'k-hf', 'HF_TOKEN alias works');
+const cfNoAcct = availableProviders({ CLOUDFLARE_API_TOKEN: 'k-cf' }, 'cloudflare');
+ok(cfNoAcct.providers.length === 0 && cfNoAcct.skipped.length === 1, 'cloudflare requires account id');
+const filtered = availableProviders(allEnv, 'openai');
+ok(filtered.providers.length === 1 && filtered.providers[0].id === 'openai', 'provider filter works');
+
+/* no-key honest skip */
+function baseDataset() {
+  return {
+    version: 1, updatedAt: '2026-01-01T00:00:00.000Z', generator: 'astra-reach',
+    items: [
+      { id: 'github:a/b', source: 'github', title: 'Repo A', url: 'https://github.com/a/b', text: 'Alpha beta gamma delta content about neural networks.', fetchedAt: '2026-01-01T00:00:00.000Z' },
+      { id: 'wiki:x', source: 'wikipedia', title: 'Topic X', url: 'https://en.wikipedia.org/wiki/X', text: 'X is a topic in computer science and machine learning.', fetchedAt: '2026-01-01T00:00:00.000Z' }
+    ]
+  };
 }
-
-/* 2. parsePairs strictness */
-section('parsePairs');
-let p = parsePairs('```json\n[{"q":"What is AI?","a":"AI is the simulation of human intelligence."},{"q":"What is ML?","a":"ML is a subset of AI that learns from data."}]\n```', 2);
-ok(p.ok && p.pairs.length === 2 && p.pairs[0].q === 'What is AI?', 'parses fenced JSON array of pairs');
-p = parsePairs('[{"q":"short","a":"x"}]', 5);
-ok(!p.ok, 'rejects too-short q/a values');
-p = parsePairs('not json at all', 3);
-ok(!p.ok && /no JSON array/.test(p.error), 'rejects non-JSON text honestly');
-p = parsePairs('[{"q":"Valid question here?","a":"Valid answer here."},{"q":"Valid question here?","a":"Valid answer here."}]', 5);
-ok(p.ok && p.pairs.length === 1, 'deduplicates identical pairs');
-p = parsePairs('[{"q":"Q one valid?","a":"A one valid."},{"q":"Q two valid?","a":"A two valid."},{"q":"Q three valid?","a":"A three valid."}]', 2);
-ok(p.ok && p.pairs.length === 2, 'caps to requested count');
-p = parsePairs('[{"q":"Valid question here?","a":"Valid answer here.","extra":1}]', 2);
-ok(p.ok && p.pairs.length === 1, 'accepts object with q/a keys');
-
-/* 3. resolveOptions bounds */
-section('options');
-const o1 = resolveOptions({ env: {}, provider: 'openai', maxItems: '999', pairsPerItem: '99' });
-eq(o1.selected.join(','), 'openai', 'provider selection single');
-ok(o1.maxItems === 50 && o1.pairsPerItem === 10, 'bounds maxItems/pairsPerItem');
-const o2 = resolveOptions({ env: { AUGMENT_PROVIDER: 'all' } });
-eq(o2.selected.join(','), 'gemini,openai,nvidia', 'default provider list is gemini/openai/nvidia');
-const o3 = resolveOptions({ env: {}, provider: 'groq' });
-ok(o3.selected.length === 0, 'unknown provider rejected');
-
-/* 4. mocked fetch: no key -> honest skip */
-section('no key skip');
-const baseDoc = () => ({
-  version: 1, updatedAt: '2026-01-01T00:00:00.000Z', generator: 'astra-reach',
-  items: [
-    { id: 'wiki:1', source: 'wikipedia', title: 'Transformer', url: 'https://en.wikipedia.org/wiki/Transformer', text: 'A transformer is a deep learning architecture based on attention. It processes sequences in parallel.', fetchedAt: '2026-01-01T00:00:00.000Z' },
-    { id: 'github:2', source: 'github', title: 'PyTorch', url: 'https://github.com/pytorch/pytorch', text: 'PyTorch is an open source machine learning framework with tensor computation and autograd.', fetchedAt: '2026-01-01T00:00:00.000Z' },
-    { id: 'wiki:3', source: 'wikipedia', title: 'Photosynthesis', url: 'https://en.wikipedia.org/wiki/Photosynthesis', text: 'Photosynthesis converts light energy into chemical energy in plants.', fetchedAt: '2026-01-01T00:00:00.000Z' }
-  ]
-});
 let calls = [];
-let fetchImpl = async (url, opts) => { calls.push({ url, opts }); throw new Error('unexpected fetch'); };
-let res = await augmentDataset(baseDoc(), { env: {}, fetchImpl, log: () => {} });
-ok(res.ok && res.skipped && /no API key set/.test(res.reason), 'honest skip when no keys set', res.reason);
-eq(calls.length, 0, 'zero network calls when no keys');
-eq(res.doc.items.length, 3, 'dataset untouched when skipped');
-
-/* 5. mocked fetch: all three providers round-robin */
-section('augment with gemini/openai/nvidia');
-const keys = { GEMINI_API_KEY: 'gem-test-key-AAA111', OPENAI_API_KEY: 'sk-test-key-BBB222', NVIDIA_API_KEY: 'nvapi-test-key-CCC333' };
-calls = [];
-fetchImpl = async (url, opts) => {
-  calls.push({ url, opts });
-  if (url.indexOf('generativelanguage.googleapis.com') >= 0) {
-    return jsonRes({ candidates: [{ content: { parts: [{ text: JSON.stringify([
-      { q: 'Transformer kis par based hai?', a: 'Transformer attention mechanism par based hai.' },
-      { q: 'Transformer sequences kaise process karta hai?', a: 'Ye sequences ko parallel process karta hai.' }
-    ]) }] } }] });
-  }
-  if (url === 'https://api.openai.com/v1/chat/completions') {
-    return jsonRes({ choices: [{ message: { content: '```json\n' + JSON.stringify([
-      { q: 'PyTorch kya hai?', a: 'PyTorch ek open source machine learning framework hai.' },
-      { q: 'PyTorch mein autograd kya karta hai?', a: 'Autograd gradients automatically compute karta hai.' }
-    ]) + '\n```' } }] });
-  }
-  if (url === 'https://integrate.api.nvidia.com/v1/chat/completions') {
-    return jsonRes({ choices: [{ message: { content: JSON.stringify([
-      { q: 'Photosynthesis kya hai?', a: 'Photosynthesis light energy ko chemical energy mein badalta hai.' },
-      { q: 'Photosynthesis plants mein kahan hota hai?', a: 'Ye plants ke chloroplasts mein hota hai.' }
-    ]) } }] });
-  }
-  throw new Error('unexpected url ' + url);
-};
-res = await augmentDataset(baseDoc(), { env: keys, fetchImpl, log: () => {}, maxItems: '3', pairsPerItem: '2', nowIso: () => '2026-01-02T00:00:00.000Z' });
-ok(res.ok && !res.skipped, 'augment succeeds', res.error);
-eq(calls.length, 3, 'one call per selected item');
-eq(res.itemsProcessed, 3, 'three items processed');
-eq(res.pairsAdded, 6, 'six pairs added');
-ok(res.doc.items.length === 6, 'dataset has 3 base + 3 augmented items');
-const gemCall = calls.find(c => c.url.indexOf('generativelanguage.googleapis.com') >= 0);
-ok(gemCall.url.indexOf('/models/gemini-2.0-flash:generateContent?key=' + encodeURIComponent(keys.GEMINI_API_KEY)) >= 0, 'Gemini endpoint + key query');
-ok(JSON.parse(gemCall.opts.body).contents[0].parts[0].text.indexOf('Transformer') >= 0, 'Gemini prompt includes item context');
-const oaCall = calls.find(c => c.url === 'https://api.openai.com/v1/chat/completions');
-ok(oaCall.opts.headers.Authorization === 'Bearer ' + keys.OPENAI_API_KEY, 'OpenAI Bearer header');
-eq(JSON.parse(oaCall.opts.body).model, 'gpt-4o-mini', 'OpenAI default model');
-ok(JSON.parse(oaCall.opts.body).messages[0].content.indexOf('PyTorch') >= 0, 'OpenAI prompt includes item context');
-const nvCall = calls.find(c => c.url === 'https://integrate.api.nvidia.com/v1/chat/completions');
-ok(nvCall.opts.headers.Authorization === 'Bearer ' + keys.NVIDIA_API_KEY, 'NVIDIA Bearer header');
-eq(JSON.parse(nvCall.opts.body).model, 'meta/llama-3.1-8b-instruct', 'NVIDIA default model');
-const augGem = res.doc.items.find(it => it.id === 'llm:gemini:wiki:1');
-ok(augGem && augGem.source === 'llm:gemini' && augGem.augmentedFrom === 'wiki:1' && augGem.pairs.length === 2 && /^Q: /.test(augGem.text), 'Gemini item marked source + pairs');
-const augOa = res.doc.items.find(it => it.id === 'llm:openai:github:2');
-ok(augOa && augOa.source === 'llm:openai' && augOa.pairs.length === 2, 'OpenAI item marked source + pairs');
-const augNv = res.doc.items.find(it => it.id === 'llm:nvidia:wiki:3');
-ok(augNv && augNv.source === 'llm:nvidia' && augNv.pairs.length === 2, 'NVIDIA item marked source + pairs');
-ok(res.doc.updatedAt === '2026-01-02T00:00:00.000Z', 'dataset updatedAt refreshed');
-ok(res.doc.items.filter(it => it.id.indexOf('llm:') !== 0).length === 3, 'original items preserved');
-const serialized = JSON.stringify(res);
-ok(!serialized.includes(keys.GEMINI_API_KEY) && !serialized.includes(keys.OPENAI_API_KEY) && !serialized.includes(keys.NVIDIA_API_KEY), 'keys never present in output/doc');
-
-/* 6. dedupe on second run */
-section('dedupe + rotation');
-calls = [];
-const second = await augmentDataset(res.doc, { env: keys, fetchImpl, log: () => {}, maxItems: '3', pairsPerItem: '2' });
-ok(second.ok && second.skipped && second.pairsAdded === 0, 'second identical run adds no duplicate pairs', second.reason);
-const third = await augmentDataset(res.doc, { env: { OPENAI_API_KEY: keys.OPENAI_API_KEY }, provider: 'openai', fetchImpl, log: () => {}, maxItems: '1', pairsPerItem: '1' });
-ok(third.ok && third.skipped, 'single provider with duplicate response skipped', third.reason);
-
-/* 7. single provider selection only calls that provider */
-section('provider selection');
-calls = [];
-fetchImpl = async (url, opts) => {
-  calls.push({ url, opts });
-  return jsonRes({ choices: [{ message: { content: JSON.stringify([{ q: 'New unique question one?', a: 'New unique answer one.' }]) } }] });
-};
-res = await augmentDataset(baseDoc(), { env: keys, provider: 'nvidia', fetchImpl, log: () => {}, maxItems: '1', pairsPerItem: '1' });
-ok(res.ok && !res.skipped && res.pairsAdded === 1, 'provider=nvidia single call succeeds', res.error);
-eq(calls.length, 1, 'only one provider call');
-ok(calls[0].url === 'https://integrate.api.nvidia.com/v1/chat/completions', 'only NVIDIA endpoint called');
-
-/* 8. malformed response + HTTP error with redaction + retry 429 */
-section('errors + retries');
-calls = [];
-fetchImpl = async (url, opts) => { calls.push({ url, opts }); return jsonRes({ choices: [{ message: { content: 'plain text not json' } }] }); };
-res = await augmentDataset(baseDoc(), { env: { OPENAI_API_KEY: keys.OPENAI_API_KEY }, provider: 'openai', fetchImpl, log: () => {}, maxItems: '1' });
-ok(res.ok && res.skipped && res.errors.length === 1, 'malformed response skipped honestly');
-eq(res.pairsAdded, 0, 'malformed response adds nothing');
-
-calls = [];
-fetchImpl = async (url, opts) => { calls.push({ url, opts }); return jsonRes({ error: { message: 'bad key ' + keys.GEMINI_API_KEY } }, 401); };
-res = await augmentDataset(baseDoc(), { env: { GEMINI_API_KEY: keys.GEMINI_API_KEY }, provider: 'gemini', fetchImpl, log: () => {}, retries: 0, maxItems: '1' });
-ok(res.ok && res.skipped && res.errors.length === 1, 'HTTP 401 skipped honestly');
-ok(res.errors[0].error.indexOf(keys.GEMINI_API_KEY) < 0 && res.errors[0].error.indexOf('[redacted]') >= 0, 'key redacted in error', res.errors[0].error);
-eq(calls.length, 1, '401 not retried');
-
-calls = [];
-let attempt = 0;
-fetchImpl = async (url, opts) => {
-  calls.push({ url, opts });
-  attempt++;
-  if (attempt === 1) return jsonRes({ error: { message: 'rate limited' } }, 429, { 'retry-after': '0' });
-  return jsonRes({ candidates: [{ content: { parts: [{ text: JSON.stringify([{ q: 'Retry question works?', a: 'Retry answer works.' }]) }] } }] });
-};
-res = await augmentDataset(baseDoc(), { env: { GEMINI_API_KEY: keys.GEMINI_API_KEY }, provider: 'gemini', fetchImpl, log: () => {}, sleepFn: async () => {}, maxItems: '1' });
-ok(res.ok && !res.skipped && res.pairsAdded === 1, '429 retried then succeeded', res.error);
-eq(calls.length, 2, 'retry made two calls');
-
-calls = [];
-fetchImpl = async () => { throw new TypeError('fetch failed'); };
-res = await augmentDataset(baseDoc(), { env: { OPENAI_API_KEY: keys.OPENAI_API_KEY }, provider: 'openai', fetchImpl, log: () => {}, sleepFn: async () => {}, retries: 1, maxItems: '1' });
-ok(res.ok && res.skipped && res.errors.length === 1 && /network error/.test(res.errors[0].error), 'network error skipped honestly');
-eq(calls.length, 0, 'network error recorded without url calls counter (mock threw before push)');
-
-/* 9. bounds: maxItems + maxPairsTotal + maxAugmented trim */
-section('bounds');
-calls = [];
-fetchImpl = async (url, opts) => {
-  calls.push({ url, opts });
-  const n = calls.length;
-  return jsonRes({ choices: [{ message: { content: JSON.stringify([{ q: 'Bounded question number ' + n + '?', a: 'Bounded answer number ' + n + '.' }]) } }] });
-};
-res = await augmentDataset(baseDoc(), { env: { OPENAI_API_KEY: keys.OPENAI_API_KEY }, provider: 'openai', fetchImpl, log: () => {}, maxItems: '2', pairsPerItem: '1' });
-ok(res.ok && calls.length === 2 && res.pairsAdded === 2, 'maxItems bounds provider calls');
-
-const many = baseDoc();
-for (let i = 0; i < 8; i++) many.items.push({ id: 'extra:' + i, source: 'test', title: 'Extra ' + i, url: '', text: 'Extra text content number ' + i + ' for augmentation.', fetchedAt: '2026-01-01T00:00:00.000Z' });
-const manyWithLlm = Object.assign({}, many, { items: many.items.concat(Array.from({ length: 5 }, (_, i) => ({ id: 'llm:gemini:old:' + i, source: 'llm:gemini', title: 'old ' + i, text: 'Q: old q ' + i + '?\nA: old a ' + i + '.', pairs: [{ q: 'old q ' + i + '?', a: 'old a ' + i + '.' }] }))) });
-calls = [];
-fetchImpl = async (url, opts) => {
-  calls.push({ url, opts });
-  const n = calls.length;
-  return jsonRes({ choices: [{ message: { content: JSON.stringify([{ q: 'Cap question number ' + n + '?', a: 'Cap answer number ' + n + '.' }]) } }] });
-};
-res = await augmentDataset(manyWithLlm, { env: { OPENAI_API_KEY: keys.OPENAI_API_KEY, LLM_MAX_AUGMENTED: '6' }, provider: 'openai', fetchImpl, log: () => {}, maxItems: '3', pairsPerItem: '1' });
-ok(res.ok && res.doc.items.filter(it => it.id.indexOf('llm:') === 0).length === 6, 'LLM_MAX_AUGMENTED trims old llm items', String(res.doc.items.filter(it => it.id.indexOf('llm:') === 0).length));
-
-/* 10. CLI: missing dataset, no-key skip with file untouched */
-section('CLI');
-const tmp = await mkdtemp(path.join(tmpdir(), 'astra-llm-test-'));
-try {
-  const missing = await runNode(['llm-augment.mjs', '--dataset', path.join(tmp, 'nope.json')], { env: {} });
-  ok(missing.code === 1 && /could not read dataset/.test(missing.stderr + missing.stdout), 'CLI missing dataset exits 1 honestly', missing.stdout + missing.stderr);
-  const dsPath = path.join(tmp, 'astra-live-dataset.json');
-  const dsText = JSON.stringify(baseDoc(), null, 2);
-  await writeFile(dsPath, dsText, 'utf8');
-  const skip = await runNode(['llm-augment.mjs', '--dataset', dsPath], { env: {} });
-  ok(skip.code === 0 && /skipped/.test(skip.stdout), 'CLI no-key run exits 0 with honest skip', skip.stdout + skip.stderr);
-  const after = await readFile(dsPath, 'utf8');
-  ok(after === dsText, 'CLI no-key run leaves dataset file untouched');
-} finally {
-  await rm(tmp, { recursive: true, force: true });
+let fetchImpl = async () => { throw new Error('unexpected fetch'); };
+{
+  const ds = baseDataset();
+  const before = JSON.stringify(ds);
+  const s = await augmentDataset(ds, { env: {}, fetchImpl: async (...a) => { calls.push(a); return jsonRes({}); }, logger: () => {} });
+  ok(s.ok && s.added === 0 && s.calls === 0 && s.providersSkipped.length === 8, 'no keys => honest skip, zero calls');
+  ok(/skip/i.test(s.note || ''), 'no keys => skip note');
+  eq(JSON.stringify(ds), before, 'no keys => dataset unchanged');
+  eq(calls.length, 0, 'no keys => fetch never called');
 }
 
-console.log('\nLLM AUGMENT TEST RESULTS: ' + passed + ' passed / ' + failed + ' failed / ' + (passed + failed) + ' total');
-if (failed) { console.log('\nFAILURES:'); failures.forEach(f => console.log(' - ' + f)); process.exit(1); }
+/* all 8 providers mocked fetch simulation */
+function providerFromUrl(url) {
+  if (url.includes('openrouter.ai')) return 'openrouter';
+  if (url.includes('api.groq.com')) return 'groq';
+  if (url.includes('integrate.api.nvidia.com')) return 'nvidia';
+  if (url.includes('generativelanguage.googleapis.com')) return 'gemini';
+  if (url.includes('models.github.ai')) return 'github';
+  if (url.includes('api.cloudflare.com')) return 'cloudflare';
+  if (url.includes('router.huggingface.co')) return 'huggingface';
+  if (url.includes('api.openai.com')) return 'openai';
+  return 'unknown';
+}
+function mockProviderResponse(pid, url, opts, n) {
+  const pairs = [];
+  for (let i = 0; i < n; i++) pairs.push({ q: pid + ' question ' + (i + 1) + ' about topic?', a: pid + ' answer ' + (i + 1) + ' with real facts.' });
+  const txt = JSON.stringify(pairs);
+  if (pid === 'gemini') return jsonRes({ candidates: [{ content: { parts: [{ text: txt }] } }] });
+  if (pid === 'cloudflare') return jsonRes({ success: true, result: { response: txt } });
+  return jsonRes({ choices: [{ message: { role: 'assistant', content: txt } }] });
+}
+{
+  const ds = baseDataset();
+  calls = [];
+  fetchImpl = async (url, opts) => {
+    calls.push({ url: String(url), opts: opts || {} });
+    const pid = providerFromUrl(String(url));
+    return mockProviderResponse(pid, String(url), opts, 2);
+  };
+  const s = await augmentDataset(ds, { env: allEnv, maxItems: 1, count: 2, maxCalls: 8, fetchImpl, retryBaseMs: 0, logger: () => {} });
+  eq(s.added, 16, 'all providers added 16 pairs');
+  eq(s.calls, 8, 'all providers 8 calls');
+  eq(s.providersUsed.length, 8, 'all 8 providers used');
+  eq(s.errors.length, 0, 'all providers no errors');
+  eq(ds.items.length, 18, 'dataset grew by 16 items');
+  eq(calls.length, 8, 'fetch called 8 times');
+  ok(!JSON.stringify(s).includes('k-or') && !JSON.stringify(s).includes('k-oai'), 'summary never includes keys');
+  const expectedUrls = {
+    openrouter: 'https://openrouter.ai/api/v1/chat/completions',
+    groq: 'https://api.groq.com/openai/v1/chat/completions',
+    nvidia: 'https://integrate.api.nvidia.com/v1/chat/completions',
+    gemini: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=k-gem',
+    github: 'https://models.github.ai/inference/chat/completions',
+    cloudflare: 'https://api.cloudflare.com/client/v4/accounts/acct-1/ai/run/@cf/meta/llama-3.1-8b-instruct',
+    huggingface: 'https://router.huggingface.co/v1/chat/completions',
+    openai: 'https://api.openai.com/v1/chat/completions'
+  };
+  for (const pid of expected) {
+    const c = calls.find(x => providerFromUrl(x.url) === pid);
+    ok(!!c, 'call made for ' + pid);
+    if (!c) continue;
+    eq(c.url, expectedUrls[pid], 'endpoint exact ' + pid);
+    const headers = c.opts.headers || {};
+    const body = JSON.parse(c.opts.body);
+    if (pid === 'gemini') {
+      ok(c.url.includes('?key=k-gem'), 'gemini key query');
+      ok(body.contents && body.contents[0].parts[0].text.includes('Repo A'), 'gemini contents/parts prompt');
+      ok(!headers.Authorization, 'gemini no auth header');
+    } else if (pid === 'cloudflare') {
+      eq(headers.Authorization, 'Bearer k-cf', 'cloudflare bearer');
+      ok(Array.isArray(body.messages) && body.messages[0].content.includes('Repo A'), 'cloudflare messages prompt');
+    } else {
+      eq(headers.Authorization, 'Bearer ' + { openrouter: 'k-or', groq: 'k-groq', nvidia: 'k-nv', github: 'k-gh', huggingface: 'k-hf', openai: 'k-oai' }[pid], 'bearer auth ' + pid);
+      ok(body.model && Array.isArray(body.messages) && body.messages[0].content.includes('Repo A'), 'openai-compatible body ' + pid);
+    }
+  }
+  const gen = ds.items.filter(it => String(it.source || '').startsWith('llm-augment:'));
+  eq(gen.length, 16, 'generated items have source llm-augment:<provider>');
+  expected.forEach(pid => eq(gen.filter(it => it.source === 'llm-augment:' + pid).length, 2, '2 items source marked ' + pid));
+  ok(gen.every(it => it.id.startsWith('llmqa:') && it.text.startsWith('Q: ') && it.text.includes('\nA: ') && it.generatedBy && it.model && it.baseItemId && it.topic && it.url), 'generated item schema fields present');
+  ok(new Set(ds.items.map(it => it.id)).size === ds.items.length, 'all item ids unique');
+  ok(ds.llmAugment && ds.llmAugment.added === 16 && ds.llmAugment.providers.length === 8, 'dataset llmAugment metadata recorded');
+  ok(ds.updatedAt !== '2026-01-01T00:00:00.000Z', 'dataset updatedAt advanced');
+
+  /* dedup on second run */
+  const beforeSecond = ds.items.length;
+  const s2 = await augmentDataset(ds, { env: allEnv, maxItems: 1, count: 2, maxCalls: 8, fetchImpl, retryBaseMs: 0, logger: () => {} });
+  eq(s2.added, 0, 'second run dedupes all pairs');
+  ok(s2.skippedPairs >= 16, 'second run skippedPairs counted', String(s2.skippedPairs));
+  eq(ds.items.length, beforeSecond, 'second run adds no duplicate items');
+}
+
+/* bad JSON provider adds nothing */
+{
+  const ds = baseDataset();
+  const before = JSON.stringify(ds);
+  const s = await augmentDataset(ds, { env: { GROQ_API_KEY: 'k-groq' }, maxItems: 1, count: 2, fetchImpl: async () => jsonRes({ choices: [{ message: { content: 'sorry no json' } }] }), retryBaseMs: 0, logger: () => {} });
+  ok(s.added === 0 && s.errors.length === 1 && /parse fail/.test(s.errors[0].error), 'bad JSON => honest parse error, nothing added');
+  eq(JSON.stringify(ds), before, 'bad JSON => dataset unchanged');
+}
+
+/* retries + rate limit handling */
+{
+  let n = 0;
+  const sleeps = [];
+  const prov = availableProviders({ GROQ_API_KEY: 'k-retry' }, 'groq').providers[0];
+  const res = await callProvider(prov, 'hello', {
+    retryBaseMs: 10,
+    sleep: async (ms) => { sleeps.push(ms); },
+    fetchImpl: async () => {
+      n++;
+      if (n === 1) return jsonRes({ error: { message: 'rate limit' } }, 429, { 'retry-after': '1' });
+      if (n === 2) return jsonRes({ error: { message: 'server' } }, 500);
+      return jsonRes({ choices: [{ message: { content: 'ok after retry' } }] });
+    }
+  });
+  ok(res.ok && res.text === 'ok after retry' && res.attempts === 3 && n === 3, '429/500 retries succeed on 3rd attempt');
+  ok(sleeps.length === 2, 'retry sleeps twice', JSON.stringify(sleeps));
+  let n401 = 0;
+  const res401 = await callProvider(prov, 'hello', {
+    retryBaseMs: 0, sleep: async () => {},
+    fetchImpl: async () => { n401++; return jsonRes({ error: { message: 'bad key k-retry' } }, 401); }
+  });
+  ok(!res401.ok && res401.attempts === 1 && n401 === 1, '401 not retried');
+  ok(res401.error.includes('[redacted]') && !res401.error.includes('k-retry'), 'error redacts key');
+}
+
+/* bounds: MAX_ITEMS and count */
+{
+  const ds = baseDataset();
+  ds.items.push({ id: 'extra:1', source: 'github', title: 'Extra 1', url: 'https://x/1', text: 'extra text one about transformers', fetchedAt: '2026-01-01T00:00:00.000Z' });
+  ds.items.push({ id: 'extra:2', source: 'github', title: 'Extra 2', url: 'https://x/2', text: 'extra text two about pytorch', fetchedAt: '2026-01-01T00:00:00.000Z' });
+  let nCalls = 0;
+  const s = await augmentDataset(ds, {
+    env: { GROQ_API_KEY: 'k-groq' }, maxItems: 2, count: 1, fetchImpl: async () => {
+      nCalls++;
+      return jsonRes({ choices: [{ message: { content: JSON.stringify([{ q: 'unique q ' + nCalls + '?', a: 'unique a ' + nCalls + '.' }, { q: 'extra q ' + nCalls + '?', a: 'extra a ' + nCalls + '.' }]) } }] });
+    }, retryBaseMs: 0, logger: () => {}
+  });
+  eq(nCalls, 2, 'MAX_ITEMS bounds calls to 2 items');
+  eq(s.added, 2, 'count=1 bounds pairs per call to 1');
+}
+
+/* provider filter */
+{
+  const ds = baseDataset();
+  calls = [];
+  let pn = 0;
+  const s = await augmentDataset(ds, {
+    env: allEnv, maxItems: 2, count: 1, provider: 'openai', fetchImpl: async (url, opts) => {
+      pn++;
+      calls.push({ url: String(url), opts: opts || {} });
+      return jsonRes({ choices: [{ message: { content: JSON.stringify([{ q: 'filtered q ' + pn + '?', a: 'filtered a ' + pn + '.' }]) } }] });
+    }, retryBaseMs: 0, logger: () => {}
+  });
+  ok(s.calls === 2 && s.providersUsed.length === 1 && s.providersUsed[0] === 'openai' && s.added === 2, 'provider filter only uses openai', JSON.stringify({calls:s.calls,used:s.providersUsed,added:s.added}));
+  ok(calls.every(c => c.url.includes('api.openai.com')), 'provider filter only calls openai endpoint');
+}
+
+/* CLI no-key honest skip leaves file unchanged */
+{
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'astra-augment-'));
+  const dsPath = path.join(tmp, 'astra-live-dataset.json');
+  const ds = baseDataset();
+  fs.writeFileSync(dsPath, JSON.stringify(ds, null, 2));
+  const before = fs.readFileSync(dsPath, 'utf8');
+  const origLog = console.log;
+  console.log = () => {};
+  let s;
+  try { s = await runCli(['--dataset', dsPath], {}); } finally { console.log = origLog; }
+  ok(s.ok && s.added === 0 && s.calls === 0, 'CLI no keys honest skip');
+  eq(fs.readFileSync(dsPath, 'utf8'), before, 'CLI no keys leaves dataset file unchanged');
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+/* workflow + README docs */
+{
+  const wf = findFile([path.join(HERE, 'update-dataset.yml'), path.join(HERE, '.github/workflows/update-dataset.yml')]);
+  ok(!!wf, 'workflow file present');
+  if (wf) {
+    const w = fs.readFileSync(wf, 'utf8');
+    ok(w.includes('node build-live-dataset.mjs'), 'workflow runs build-live-dataset');
+    ok(w.includes('node llm-augment.mjs'), 'workflow runs llm-augment');
+    ok(w.includes('python train.py'), 'workflow runs train.py');
+    ok(w.indexOf('node llm-augment.mjs') < w.indexOf('python train.py'), 'workflow order: llm-augment before train.py');
+    ok(w.includes('workflow_dispatch:') && w.includes('provider:') && w.includes('count:') && w.includes('max_items:'), 'workflow_dispatch inputs provider/count/max_items');
+    ['OPENROUTER_API_KEY', 'GROQ_API_KEY', 'NVIDIA_API_KEY', 'GEMINI_API_KEY', 'GITHUB_TOKEN', 'CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID', 'HUGGINGFACE_API_KEY', 'HF_TOKEN', 'OPENAI_API_KEY'].forEach(k => ok(w.includes(k + ': ${{ secrets.' + k + ' }}'), 'workflow maps secret env: ' + k));
+    ok(w.includes('models: read'), 'workflow permissions models read');
+    ok(w.includes('--provider "$AUGMENT_PROVIDER"') && w.includes('--count "$AUGMENT_COUNT"'), 'workflow quotes dispatch inputs safely');
+  }
+  const readme = findFile([path.join(HERE, 'README-server-training.md'), path.join(HERE, '../README-server-training.md')]);
+  ok(!!readme, 'README-server-training.md present');
+  if (readme) {
+    const r = fs.readFileSync(readme, 'utf8');
+    ok(r.includes('llm-augment.mjs'), 'README documents llm-augment');
+    ['OPENROUTER_API_KEY', 'GROQ_API_KEY', 'NVIDIA_API_KEY', 'GEMINI_API_KEY', 'CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID', 'HUGGINGFACE_API_KEY', 'HF_TOKEN', 'OPENAI_API_KEY'].forEach(k => ok(r.includes(k), 'README documents secret: ' + k));
+    ok(/Actions secrets|repository secret/i.test(r), 'README documents GitHub Actions secrets setup');
+    ok(/paste/i.test(r), 'README documents manual workflow paste');
+  }
+}
+
+console.log(JSON.stringify({ pass, fail, total: pass + fail, failures }, null, 2));
+if (fail > 0) process.exit(1);

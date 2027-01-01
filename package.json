@@ -11,7 +11,7 @@
     "update": "node build-live-dataset.mjs",
     "test": "node test_autoupdate.mjs",
     "augment": "node llm-augment.mjs",
-    "test:llm": "node test_llm_augment.mjs"
+    "test:augment": "node test_llm_augment.mjs"
   },
   "dependencies": {
     "@netlify/blobs": "^8.1.0"

@@ -6,8 +6,6 @@ Ye folder server-side training ke liye hai: live dataset se ek chhota next-token
 
 | File | Kaam |
 |---|---|
-| `llm-augment.mjs` | Optional LLM data augmentation — Gemini / OpenAI / NVIDIA API se dataset items par grounded Q&A pairs generate karke dataset mein add karta hai (sirf env keys se) |
-| `test_llm_augment.mjs` | `llm-augment.mjs` ke tests (mocked fetch, no keys hardcoded) |
 | `train.py` | PyTorch training script — dataset se vocab + model train karke `astra-server-model.json` export karta hai |
 | `requirements.txt` | `torch>=2.2.0` |
 | `update-dataset.yml` | Updated GitHub Actions workflow — daily dataset refresh + `train.py` + model commit |
@@ -32,41 +30,7 @@ GitHub connector workflow files write nahi kar sakta, isliye workflow file manua
 4. Actions tab → workflow "Update Astra live dataset + train server model" → **Run workflow** se pehli baar manually chalao.
 
 Uske baad daily 03:00 UTC (08:30 IST) par:
-`build-live-dataset.mjs` → naya dataset → `llm-augment.mjs` (agar API keys set hain) → `python train.py` → naya `astra-server-model.json` → auto commit.
-
-## LLM data augmentation (API keys — sirf 3 providers)
-
-`llm-augment.mjs` dataset ke selected items par real provider API se grounded Q&A pairs banata hai, JSON strictly validate karta hai, duplicates skip karta hai, aur naye items ko `source: "llm:<provider>"` mark karke `astra-live-dataset.json` mein append karta hai. Supported providers sirf: **Gemini (`google/gemini`)**, **OpenAI**, **NVIDIA**.
-
-### GitHub Actions secrets kaise add karein (ek baar)
-
-1. Repo `mahavir111amrit-cloud/Astra-auto-update` kholo.
-2. **Settings → Secrets and variables → Actions → New repository secret** par jao.
-3. Ye secrets add karo (jo provider chahiye wahi; sab optional hain):
-   - `GEMINI_API_KEY` — Google AI Studio / Gemini API key
-   - `OPENAI_API_KEY` — OpenAI API key
-   - `NVIDIA_API_KEY` — NVIDIA Build / NIM API key (`nvapi-...`)
-4. Koi key add nahi ki to `llm-augment.mjs` honestly skip karta hai (exit 0) aur dataset untouched rehta hai — pipeline fail nahi hota. Keys kabhi code/file/log mein embed nahi hoti, sirf env vars se aati hain aur error messages mein redact hoti hain.
-
-### Optional env / workflow_dispatch controls
-
-| Env / input | Default | Kaam |
-|---|---|---|
-| `AUGMENT_PROVIDER` / input `provider` | `all` | `all`, `gemini`, `openai`, `nvidia` |
-| `MAX_ITEMS` / input `max_items` | `5` | kitne dataset items par LLM call ho (1–50) |
-| `PAIRS_PER_ITEM` | `2` | har item par kitne Q&A pairs (1–10) |
-| `MAX_PAIRS_TOTAL` | `30` | ek run mein max total pairs |
-| `LLM_MAX_AUGMENTED` | `60` | dataset mein max `llm:*` items rakhe jaate hain (purane trim) |
-| `GEMINI_MODEL` / `OPENAI_MODEL` / `NVIDIA_MODEL` | `gemini-2.0-flash` / `gpt-4o-mini` / `meta/llama-3.1-8b-instruct` | model override |
-
-Workflow mein `llm-augment.mjs` step `python train.py` se pehle chalta hai, isliye naye LLM-generated pairs usi din ke server model training mein include ho jaate hain. Workflow file (`.github/workflows/update-dataset.yml`) GitHub App se write nahi ho sakti — updated YAML manually paste karni hogi (repo mein workflow file kholo → edit → paste → commit).
-
-Local test:
-
-```bash
-node --check llm-augment.mjs
-node test_llm_augment.mjs
-```
+`build-live-dataset.mjs` → naya dataset → `python train.py` → naya `astra-server-model.json` → auto commit.
 
 ## App commands (astra-ai.html, chat-only)
 
@@ -78,3 +42,73 @@ node test_llm_augment.mjs
 - `server training status` — live check: dataset feed updatedAt/items, server model file, workflow (cron + train.py step), last GitHub Actions run, aur final LIVE / NOT LIVE verdict.
 
 Ye server model Mera AI / Astra AI local models (`astra_my_model` / `astra_owner_model`) se alag hai — koi command conflict nahi.
+
+---
+
+## LLM augmentation (`llm-augment.mjs`) — all provider keys
+
+`llm-augment.mjs` runs **before** `train.py`. It reads `astra-live-dataset.json`, and for each available API key in the environment calls that provider's **real** chat API to generate additional Q&A training pairs per dataset item/topic. Generated pairs are strict-JSON validated, deduplicated, bounded (`MAX_ITEMS`, `COUNT`, `MAX_CALLS`), and appended to `astra-live-dataset.json` with `source: "llm-augment:<provider>"` (plus `generatedBy`, `model`, `baseItemId`, `topic`). No key => honest skip (dataset unchanged). Keys are read from env only — never hardcoded, never logged.
+
+Supported providers and the exact GitHub Actions secret names:
+
+| Provider | Secret(s) | Default model | Override env |
+|---|---|---|---|
+| OpenRouter | `OPENROUTER_API_KEY` | `openai/gpt-4o-mini` | `OPENROUTER_MODEL` |
+| Groq | `GROQ_API_KEY` | `llama-3.3-70b-versatile` | `GROQ_MODEL` |
+| NVIDIA Build (NIM) | `NVIDIA_API_KEY` | `meta/llama-3.1-70b-instruct` | `NVIDIA_MODEL` |
+| Google AI Studio (Gemini) | `GEMINI_API_KEY` | `gemini-2.0-flash` | `GEMINI_MODEL` |
+| GitHub Models | `GITHUB_TOKEN` (built-in Actions token, `models: read`) | `openai/gpt-4o-mini` | `GITHUB_MODEL` |
+| Cloudflare Workers AI | `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` | `@cf/meta/llama-3.1-8b-instruct` | `CLOUDFLARE_MODEL` |
+| Hugging Face | `HUGGINGFACE_API_KEY` or `HF_TOKEN` | `Qwen/Qwen2.5-7B-Instruct` | `HUGGINGFACE_MODEL` |
+| OpenAI | `OPENAI_API_KEY` | `gpt-4o-mini` | `OPENAI_MODEL` |
+
+Limits / env:
+
+| Env | Default | Kaam |
+|---|---|---|
+| `MAX_ITEMS` | `3` | Kitne base dataset items par augment karna hai (1–50) |
+| `AUGMENT_COUNT` (or `COUNT`) | `3` | Har item/provider se kitne Q&A pairs (1–10) |
+| `MAX_CALLS` | `24` | Total provider calls ki hard limit (1–100) |
+| `AUGMENT_PROVIDER` | empty | Sirf ek provider use karo (empty = sab available keys) |
+| `DATASET_PATH` | `astra-live-dataset.json` | Dataset path |
+
+CLI:
+
+```bash
+node llm-augment.mjs
+node llm-augment.mjs --dataset astra-live-dataset.json --provider gemini --count 3 --max-items 3
+```
+
+### GitHub Actions secrets add karna (manual — ek baar)
+
+Repo `mahavir111amrit-cloud/Astra-auto-update` → **Settings → Secrets and variables → Actions → New repository secret**. Ye secrets add karo (jo providers use karne ho):
+
+- `OPENROUTER_API_KEY`
+- `GROQ_API_KEY`
+- `NVIDIA_API_KEY`
+- `GEMINI_API_KEY`
+- `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`
+- `HUGGINGFACE_API_KEY` (or `HF_TOKEN`)
+- `OPENAI_API_KEY`
+- `GITHUB_TOKEN` is workflow ke liye GitHub automatically deta hai; alag secret ki zaroorat nahi (agar alag PAT use karna ho to `GITHUB_TOKEN` secret override kar sakte ho).
+
+Jo secret set nahi hoga, us provider ke liye script honestly skip karegi — koi fake pair nahi banega.
+
+### Workflow file paste (manual — GitHub connector workflow files write nahi kar sakta)
+
+Updated workflow `work/server-llm-augment/update-dataset.yml` (repo mein `.github/workflows/update-dataset.yml`) manually paste karo:
+
+1. GitHub par repo → `.github/workflows/update-dataset.yml` → edit (pencil icon).
+2. `work/server-llm-augment/update-dataset.yml` ka poora content paste karke commit karo.
+3. Actions tab → workflow **"Update Astra live dataset + train server model"** → **Run workflow**.
+4. Inputs optional hain: `provider` (empty = all keys), `count` (default 3), `max_items` (default 3).
+
+Workflow order: `build-live-dataset.mjs` → `llm-augment.mjs` (all available provider keys) → `train.py` → commit dataset + model.
+
+Tests:
+
+```bash
+node --check llm-augment.mjs
+node --check test_llm_augment.mjs
+node test_llm_augment.mjs
+```
