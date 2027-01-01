@@ -4,42 +4,92 @@ on:
   schedule:
     # Daily at 03:00 UTC (08:30 IST). GitHub may delay scheduled runs by a few minutes.
     - cron: '0 3 * * *'
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: 'Only augment with this provider (openrouter, groq, nvidia, gemini, github, cloudflare, huggingface, openai). Empty = all providers with keys.'
+        required: false
+        default: ''
+        type: string
+      count:
+        description: 'Q&A pairs per dataset item per provider (1-10)'
+        required: false
+        default: '3'
+        type: string
+      max_items:
+        description: 'Max base dataset items to augment (1-50)'
+        required: false
+        default: '3'
+        type: string
+      epochs:
+        description: 'Fine-tune epochs (1-6, default 3 = fast)'
+        required: false
+        default: '3'
+        type: string
 
 permissions:
   contents: write
+  models: read
 
 concurrency:
   group: astra-dataset-update
   cancel-in-progress: false
 
+env:
+  PYTHONUNBUFFERED: '1'
+  OMP_NUM_THREADS: '2'
+  MKL_NUM_THREADS: '2'
+
 jobs:
   update-dataset:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
       - name: Setup Node.js 20
         uses: actions/setup-node@v4
         with:
           node-version: '20'
 
-      - name: Regenerate live dataset from real public sources
+      - name: Incremental live dataset update (merge old + new public items)
         run: node build-live-dataset.mjs
+
+      - name: Augment dataset with real LLM Q&A pairs (all providers with keys)
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          HUGGINGFACE_API_KEY: ${{ secrets.HUGGINGFACE_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          AUGMENT_PROVIDER: ${{ inputs.provider }}
+          AUGMENT_COUNT: ${{ inputs.count || '3' }}
+          MAX_ITEMS: ${{ inputs.max_items || '3' }}
+          MAX_CALLS: '24'
+        run: node llm-augment.mjs --dataset astra-live-dataset.json --provider "$AUGMENT_PROVIDER" --count "$AUGMENT_COUNT" --max-items "$MAX_ITEMS"
 
       - name: Setup Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
+          cache-dependency-path: requirements.txt
 
-      - name: Install training dependencies
-        run: pip install -r requirements.txt
+      - name: Install training dependencies (cached)
+        run: pip install --disable-pip-version-check -r requirements.txt
 
-      - name: Train Astra server model on the fresh dataset
-        run: python train.py --dataset astra-live-dataset.json --model-out astra-server-model.json --pt-out astra-server-model.pt
+      - name: Fast fine-tune Astra server model on fresh dataset (reuses previous weights)
+        env:
+          TRAIN_EPOCHS: ${{ inputs.epochs || '3' }}
+        run: python train.py --dataset astra-live-dataset.json --model-out astra-server-model.json --pt-out astra-server-model.pt --epochs "$TRAIN_EPOCHS"
 
       - name: Commit dataset + server model if changed
         run: |
@@ -50,5 +100,6 @@ jobs:
             echo "No dataset/model changes to commit"
           else
             git commit -m "chore: auto-update Astra dataset + server model [skip ci]"
+            git pull --rebase --autostash origin main || true
             git push
           fi
